@@ -8,6 +8,7 @@
 // An inactive member is blocked at the business-logic layer in borrow.controller.js.
 
 const mongoose = require('mongoose');
+const { getNextMembershipSequence } = require('../utils/counter');
 
 const memberSchema = new mongoose.Schema(
   {
@@ -55,11 +56,16 @@ const memberSchema = new mongoose.Schema(
 );
 
 // Generate a unique membershipId before saving a new member.
-// We count existing members and build an ID from that count.
+// Uses an atomic counter (see utils/counter.js) — unlike the old
+// countDocuments() approach, concurrent registrations can never collide.
 memberSchema.pre('save', async function (next) {
   if (this.isNew && !this.membershipId) {
-    const count = await mongoose.model('Member').countDocuments();
-    this.membershipId = `LIB-${String(1001 + count).padStart(4, '0')}`;
+    try {
+      const seq = await getNextMembershipSequence();
+      this.membershipId = `LIB-${String(1000 + seq).padStart(4, '0')}`;
+    } catch (error) {
+      return next(error);
+    }
   }
   next();
 });
