@@ -88,6 +88,23 @@ const updateMember = async (req, res, next) => {
 // ─────────────────────────────────────────────────────────────────────────────
 const deleteMember = async (req, res, next) => {
   try {
+    // Refuse to delete a member who still holds books — their borrowed copies
+    // would silently disappear from the library's inventory forever.
+    const unreturnedBooks = await BorrowRecord.countDocuments({
+      member: req.params.id,
+      status: { $in: ['BORROWED', 'OVERDUE'] },
+    });
+
+    if (unreturnedBooks > 0) {
+      return sendError(
+        res,
+        409,
+        `Cannot delete member: ${unreturnedBooks} book${
+          unreturnedBooks === 1 ? '' : 's'
+        } still unreturned`
+      );
+    }
+
     const member = await Member.findByIdAndDelete(req.params.id);
 
     if (!member) {

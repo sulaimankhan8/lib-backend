@@ -119,6 +119,32 @@ const updateBook = async (req, res, next) => {
     // Prevent clients from directly overriding availableCopies
     const { availableCopies, ...updateData } = req.body;
 
+    // When totalCopies changes, shift availableCopies by the same delta so the
+    // two counts stay consistent (e.g., totalCopies 5→3 puts 2 copies in stock).
+    // Reductions larger than the number of borrowed copies are rejected.
+    if (updateData.totalCopies !== undefined) {
+      const current = await Book.findById(req.params.id);
+
+      if (!current) {
+        return sendError(res, 404, 'Book not found');
+      }
+
+      const delta = Number(updateData.totalCopies) - current.totalCopies;
+      const projectedAvailable = current.availableCopies + delta;
+
+      if (projectedAvailable < 0) {
+        return sendError(
+          res,
+          400,
+          `Cannot set totalCopies to ${updateData.totalCopies}: ${
+            current.totalCopies - current.availableCopies
+          } copies are currently borrowed`
+        );
+      }
+
+      updateData.availableCopies = projectedAvailable;
+    }
+
     const book = await Book.findByIdAndUpdate(
       req.params.id,
       updateData,
@@ -144,6 +170,23 @@ const updateBook = async (req, res, next) => {
 // ─────────────────────────────────────────────────────────────────────────────
 const deleteBook = async (req, res, next) => {
   try {
+    // Refuse to delete while copies are still checked out — doing so would
+    // leave BorrowRecords pointing at a book that no longer exists.
+    const activeLoans = await BorrowRecord.countDocuments({
+      book: req.params.id,
+      status: { $in: ['BORROWED', 'OVERDUE'] },
+    });
+
+    if (activeLoans > 0) {
+      return sendError(
+        res,
+        409,
+        `Cannot delete book: ${activeLoans} ${
+          activeLoans === 1 ? 'copy is' : 'copies are'
+        } still borrowed`
+      );
+    }
+
     const book = await Book.findByIdAndDelete(req.params.id);
 
     if (!book) {

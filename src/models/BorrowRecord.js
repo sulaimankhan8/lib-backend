@@ -67,4 +67,13 @@ const borrowRecordSchema = new mongoose.Schema(
   }
 );
 
+// Race-safe duplicate-loan protection: at most ONE active (BORROWED) record
+// may exist per (book, member) pair. The partial filter leaves RETURNED and
+// OVERDUE history untouched. Concurrent duplicate issues fail at the DB level
+// with Mongo error 11000, which issueBook translates into a friendly 400.
+borrowRecordSchema.index(
+  { book: 1, member: 1 },
+  { unique: true, partialFilterExpression: { status: 'BORROWED' } }
+);
+
 module.exports = mongoose.model('BorrowRecord', borrowRecordSchema);

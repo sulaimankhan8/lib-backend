@@ -1,25 +1,25 @@
 // src/controllers/borrow.controller.js — Borrowing & Return Business Logic
 //
 // This is the most important controller. It contains the core library rules.
+// All state changes are CONCURRENCY-SAFE: availability checks happen inside
+// atomic MongoDB updates, never as a separate read-then-write.
 //
 // ISSUE BOOK flow:
 //   1. Parse bookId and memberId from the request body
 //   2. Find the Book document — return 404 if it doesn't exist
 //   3. Find the Member document — return 404 if they don't exist
 //   4. Verify the member is active — return 400 if inactive
-//   5. Verify availableCopies > 0 — return 400 if no copies available
-//   6. Check for duplicate borrowing (same book, same member, status=BORROWED)
-//   7. Create a BorrowRecord (dueDate = issuedAt + 14 days)
-//   8. Decrement book.availableCopies and save
-//   9. Return the populated borrow record
+//   5. Duplicate-borrow pre-check (friendly message; the partial unique index
+//      on BorrowRecord is the real enforcement)
+//   6. ATOMICALLY claim a copy (findOneAndUpdate matches only when a copy is free)
+//   7. Create a BorrowRecord (dueDate = issuedAt + 14 days) — restore the copy
+//      if creation fails, so inventory can't drift
 //
 // RETURN BOOK flow:
-//   1. Find the BorrowRecord by its ID
-//   2. Check it exists — 404 if not
-//   3. Check status === 'BORROWED' — 400 if already returned
-//   4. Set returnedAt = now, status = 'RETURNED'
-//   5. Increment book.availableCopies and save
-//   6. Return the updated record
+//   1. Conditionally update the BorrowRecord (status != RETURNED) — only ONE
+//      concurrent return can match, preventing double copy-restores
+//   2. Increment book.availableCopies exactly once
+//   3. Return the populated record
 
 const BorrowRecord = require('../models/BorrowRecord');
 const Book = require('../models/Book');
@@ -55,13 +55,9 @@ const issueBook = async (req, res, next) => {
       return sendError(res, 400, 'Inactive members cannot borrow books');
     }
 
-    // ── Rule 4: Book must have available copies ───────────────────────────────
-    if (book.availableCopies < 1) {
-      return sendError(res, 400, 'No copies of this book are currently available');
-    }
-
     // ── Rule 5: No duplicate active borrowing ─────────────────────────────────
-    // A member cannot borrow the same book twice while they still have a copy
+    // Fast pre-check for a friendly error message. The real guarantee is the
+    // partial unique index — a true race surfaces as Mongo 11000 below.
     const existingBorrow = await BorrowRecord.findOne({
       book: bookId,
       member: memberId,
@@ -76,21 +72,46 @@ const issueBook = async (req, res, next) => {
       );
     }
 
+    // ── Rule 4: Atomically claim a free copy ──────────────────────────────────
+    // The filter re-checks availability INSIDE MongoDB, so two concurrent
+    // requests can never both claim the last copy (no read-then-write gap).
+    const claimedBook = await Book.findOneAndUpdate(
+      { _id: bookId, availableCopies: { $gt: 0 } },
+      { $inc: { availableCopies: -1 } },
+      { new: true }
+    );
+
+    if (!claimedBook) {
+      return sendError(res, 400, 'No copies of this book are currently available');
+    }
+
     // ── Create the borrow record ──────────────────────────────────────────────
     const issuedAt = new Date();
     const dueDate = new Date(issuedAt);
     dueDate.setDate(dueDate.getDate() + 14); // 14-day loan period
 
-    const borrowRecord = await BorrowRecord.create({
-      book: bookId,
-      member: memberId,
-      issuedAt,
-      dueDate,
-    });
+    let borrowRecord;
+    try {
+      borrowRecord = await BorrowRecord.create({
+        book: bookId,
+        member: memberId,
+        issuedAt,
+        dueDate,
+      });
+    } catch (createError) {
+      // Compensate: put the claimed copy back so inventory stays accurate
+      await Book.findByIdAndUpdate(bookId, { $inc: { availableCopies: 1 } });
 
-    // ── Rule 6: Decrement availableCopies ────────────────────────────────────
-    book.availableCopies -= 1;
-    await book.save();
+      if (createError.code === 11000) {
+        // Lost the race against a concurrent identical issue (unique index)
+        return sendError(
+          res,
+          400,
+          'This member already has an active borrowing for this book'
+        );
+      }
+      throw createError;
+    }
 
     // Populate book and member details in the response so the client
     // sees full objects instead of raw ObjectIds
@@ -113,24 +134,26 @@ const returnBook = async (req, res, next) => {
   try {
     const { borrowId } = req.params;
 
-    // ── Find the borrow record ────────────────────────────────────────────────
-    const borrowRecord = await BorrowRecord.findById(borrowId);
+    // ── Conditional update: only succeeds if not already RETURNED ─────────────
+    // Matching happens INSIDE MongoDB, so two simultaneous returns cannot both
+    // pass a status check — the loser gets null instead of double-incrementing
+    // availableCopies. OVERDUE records are still returnable.
+    const borrowRecord = await BorrowRecord.findOneAndUpdate(
+      { _id: borrowId, status: { $ne: 'RETURNED' } },
+      { $set: { returnedAt: new Date(), status: 'RETURNED' } },
+      { new: true }
+    );
 
     if (!borrowRecord) {
-      return sendError(res, 404, 'Borrow record not found');
-    }
-
-    // ── Rule 8: Cannot return an already-returned book ────────────────────────
-    if (borrowRecord.status === 'RETURNED') {
+      // Distinguish "never existed" (404) from "already returned" (400)
+      const exists = await BorrowRecord.findById(borrowId);
+      if (!exists) {
+        return sendError(res, 404, 'Borrow record not found');
+      }
       return sendError(res, 400, 'This book has already been returned');
     }
 
-    // ── Update the borrow record ──────────────────────────────────────────────
-    borrowRecord.returnedAt = new Date();
-    borrowRecord.status = 'RETURNED';
-    await borrowRecord.save();
-
-    // ── Rule 7: Increment availableCopies ────────────────────────────────────
+    // ── Rule 7: Increment availableCopies — runs exactly once per return ──────
     await Book.findByIdAndUpdate(borrowRecord.book, {
       $inc: { availableCopies: 1 },
     });
